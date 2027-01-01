@@ -27,6 +27,14 @@
       ],
       "person": "zara kedi baskılı kazak",
       "price": "1.490,00 TL"
+    },
+    {
+      "store": "oysho",
+      "url": "https://www.oysho.com/tr/tr/c0p246211750.html?colorId=771",
+      "sizes": [
+        "S"
+      ],
+      "person": "beyaz eldiven"
     }
   ],
   "sleep_min_seconds": 60,
