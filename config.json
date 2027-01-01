@@ -34,7 +34,9 @@
       "sizes": [
         "S"
       ],
-      "person": "beyaz eldiven"
+      "person": "beyaz eldiven",
+      "notified_size": "S",
+      "price": "1.290,00 TL"
     }
   ],
   "sleep_min_seconds": 60,
