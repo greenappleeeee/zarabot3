@@ -24,6 +24,14 @@
         "XS"
       ],
       "person": "zara parıltılı pullu elbise"
+    },
+    {
+      "store": "stradivarius",
+      "url": "https://www.stradivarius.com/tr/dugmeli-vucuda-oturan-blazer-ceket-l05900200?colorId=1&pelement=511323710",
+      "sizes": [
+        "s"
+      ],
+      "person": "stradi blazer siyah"
     }
   ],
   "sleep_min_seconds": 60,
