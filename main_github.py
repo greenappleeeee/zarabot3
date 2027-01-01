@@ -17,7 +17,7 @@ from selenium.common.exceptions import TimeoutException, WebDriverException
 from webdriver_manager.chrome import ChromeDriverManager
 import os
 import requests
-from scraperHelpers import check_stock_zara, check_stock_bershka, check_stock_stradivarius
+from scraperHelpers import check_stock_zara, check_stock_bershka, check_stock_stradivarius, check_stock_oysho
 
 def load_config():
     """Config dosyasını yükle"""
@@ -106,15 +106,35 @@ def remove_item(target):
     ok = update_config(change, "🗑️ Kullanıcı onayıyla listeden çıkarıldı")
     return ok, (removed[0].get("person", "Ürün") if removed else None)
 
-HELP_TEXT = (
+ADD_TEXT = (
     "➕ <b>Ürün eklemek için</b> linki ve bedeni birlikte yaz:\n"
     "<code>ÜRÜN_LİNKİ S siyah ceket</code>\n\n"
     "Birden fazla beden: <code>ÜRÜN_LİNKİ S,M siyah ceket</code>\n"
-    "İsim yazmasan da olur. Zara ve Stradivarius linkleri çalışır.\n\n"
-    "📋 Listeyi görmek ve ürün çıkarmak için: <b>listele</b>\n"
-    "🔎 Şu anki stok durumunu görmek için: <b>kontrol</b>"
+    "İsim yazmasan da olur. Zara, Stradivarius ve Oysho linkleri çalışır."
 )
-SIZE_PATTERN = re.compile(r"(?:X{0,3}S|M|X{0,3}L|[2-5]XL|(?:XS|S|M|L)-(?:S|M|L|XL)|\d{2})")
+HELP_TEXT = (
+    "🤖 <b>Neler yapabilirim?</b>\n\n"
+    "📋 <b>Listele</b>: takip ettiğin ürünler, düğmeyle çıkarma\n"
+    "🔎 <b>Kontrol</b>: ürünlerin şu anki stok durumu\n"
+    "➕ <b>Ürün ekle</b>: nasıl ekleneceğini gösterir\n"
+    "🤖 <b>Bot</b>: bu menüyü açar\n\n"
+    "Aşağıdaki düğmelere basman yeterli. Cevap birkaç dakika içinde gelir."
+)
+# Yazı alanının altında sürekli duran düğmeler
+MENU_KEYBOARD = {
+    "keyboard": [[{"text": "📋 Listele"}, {"text": "🔎 Kontrol"}], [{"text": "➕ Ürün ekle"}, {"text": "🤖 Bot"}]],
+    "resize_keyboard": True,
+    "is_persistent": True,
+}
+# Telegram'ın kendi "Menü" düğmesindeki komutlar
+BOT_COMMANDS = [
+    {"command": "listele", "description": "Takip listesi ve ürün çıkarma"},
+    {"command": "kontrol", "description": "Şu anki stok durumu"},
+    {"command": "ekle", "description": "Nasıl ürün eklenir"},
+    {"command": "bot", "description": "Tüm komutlar"},
+]
+
+SIZE_PATTERN = re.compile(r"(?:X{0,3}S|M|X{0,3}L|[2-5]XL|(?:XS|S|M|L)[-/](?:S|M|L|XL)|\d{2,3}[A-F]?)")
 
 def parse_new_item(text):
     """'link beden isim' mesajını çözer. (ürün, hata mesajı) döndürür."""
@@ -128,8 +148,10 @@ def parse_new_item(text):
         store, is_product = "zara", re.search(r"-p\d+\.html$", path)
     elif host in ("stradivarius.com", "www.stradivarius.com"):
         store, is_product = "stradivarius", re.search(r"-l\d+$", path)
+    elif host in ("oysho.com", "www.oysho.com"):
+        store, is_product = "oysho", re.search(r"-l\d+$", path)
     else:
-        return None, "⚠️ Sadece Zara ve Stradivarius linklerini ekleyebilirim."
+        return None, "⚠️ Sadece Zara, Stradivarius ve Oysho linklerini ekleyebilirim."
     if not is_product:
         return None, ("⚠️ Bu link bir ürün sayfası gibi görünmüyor. Ürünü tarayıcıda açıp "
                       "adres çubuğundaki linki gönder.")
@@ -143,7 +165,7 @@ def parse_new_item(text):
         elif parts:
             name.append(word)
     if not sizes:
-        return None, "⚠️ Beden yazmadın, ürünü eklemedim.\n\n" + HELP_TEXT
+        return None, "⚠️ Beden yazmadın, ürünü eklemedim.\n\n" + ADD_TEXT
 
     person = " ".join(name)[:60]
     if not person:
@@ -188,7 +210,7 @@ def setup_telegram():
     
     return True, BOT_API, CHAT_ID
 
-def send_telegram_message(message, bot_api, chat_id, buttons=None):
+def send_telegram_message(message, bot_api, chat_id, buttons=None, keyboard=None):
     """Telegram message gönder (Linkler tıklanabilir şekilde)"""
     if not bot_api or not chat_id:
         print("⚠️ Telegram message skipped (missing credentials).")
@@ -203,6 +225,8 @@ def send_telegram_message(message, bot_api, chat_id, buttons=None):
     }
     if buttons:
         payload["reply_markup"] = json.dumps({"inline_keyboard": buttons})
+    elif keyboard:
+        payload["reply_markup"] = json.dumps(keyboard)
     
     try:
         response = requests.post(url, data=payload, timeout=10)
@@ -315,6 +339,8 @@ def check_single_item(driver, item, telegram_enabled, bot_api, chat_id, config):
                 size_in_stock = check_stock_bershka(driver, sizes_to_check)
             elif store == "stradivarius":
                 size_in_stock = check_stock_stradivarius(driver, sizes_to_check)
+            elif store == "oysho":
+                size_in_stock = check_stock_oysho(driver, sizes_to_check)
             else:
                 print(f"❌ Unsupported store: {store}")
                 return False
@@ -377,6 +403,22 @@ def send_item_list(bot_api, chat_id):
         buttons.append([{"text": f"🗑️ {i}. ürünü çıkar", "callback_data": "sil:" + item_id(item)}])
     send_telegram_message(reply, bot_api, chat_id, buttons)
 
+def simplify(text):
+    """Büyük/küçük harf ve Türkçe karakter farkını yok sayar (ÇIKAR = çıkar = cikar)"""
+    text = text.replace("İ", "i").replace("I", "i").lower()
+    return text.translate(str.maketrans("ıçğöşü", "icgosu")).strip()
+
+REMOVE_WORDS = {"cikar", "cikart", "sil", "kaldir"}
+
+def send_menu(bot_api, chat_id):
+    """Komutları ve kalıcı düğmeleri gönderir"""
+    try:
+        requests.post(f"https://api.telegram.org/bot{bot_api}/setMyCommands",
+                      data={"commands": json.dumps(BOT_COMMANDS)}, timeout=10)
+    except requests.exceptions.RequestException:
+        pass
+    send_telegram_message(HELP_TEXT, bot_api, chat_id, keyboard=MENU_KEYBOARD)
+
 def handle_telegram_updates(bot_api, chat_id):
     """Ürün ekleme, 'listele' ve 'listeden çıkar' isteklerini işler (sadece kendi sohbetinden).
 
@@ -415,7 +457,7 @@ def handle_telegram_updates(bot_api, chat_id):
                 continue
 
             text = message.get("text", "").strip()
-            command = text.lower().lstrip("/")
+            command = re.sub(r"^[^a-z0-9]+", "", simplify(text)).split("@")[0].strip()
             if command in handled:
                 continue
             handled.add(command)
@@ -425,8 +467,14 @@ def handle_telegram_updates(bot_api, chat_id):
                 report_requested = True
             elif re.search(r"https?://\S+", text):
                 send_telegram_message(add_item(text), bot_api, chat_id)
-            elif command in ("start", "yardım", "yardim", "ekle"):
-                send_telegram_message(HELP_TEXT, bot_api, chat_id)
+            elif REMOVE_WORDS & set(command.split()):
+                # Yazıyla silinmez: düğmeli liste gönderilir, silme sadece düğmeyle olur
+                send_item_list(bot_api, chat_id)
+            elif command in ("ekle", "urun ekle"):
+                send_telegram_message(ADD_TEXT, bot_api, chat_id)
+            elif text:
+                # "bot", "menü", "yardım" ve anlaşılmayan her yazı
+                send_menu(bot_api, chat_id)
 
         if updates:
             # Hepsini okundu say
@@ -458,6 +506,8 @@ def main():
     
     if not urls_to_check:
         print("❌ No URLs to check in configuration")
+        if report_requested:
+            send_telegram_message("📋 Takip listesi boş.", bot_api, chat_id)
         return
         
     # Telegram setup

@@ -233,3 +233,59 @@ def check_stock_stradivarius(driver, sizes_to_check):
         print(f"An error occurred during Stradivarius stock check: {e}")
 
     return None
+
+
+# Oysho: ana ürünün beden listesini okur (sayfadaki ilk beden listesi; alttaki öneriler atlanır)
+OYSHO_SIZES_JS = r"""
+const clean = t => (t || '').replace(/\s+/g, ' ').trim();
+const firstText = el => {
+  const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+  while (walker.nextNode()) { const t = clean(walker.currentNode.textContent); if (t) return t; }
+  return '';
+};
+const isSize = /^(X{0,3}S|M|X{0,3}L|[2-5]XL|(XS|S|M|L)[-\/](S|M|L|XL)|\d{2,3}[A-F]?)$/;
+const root = document.querySelector('main') || document.body;
+for (const list of root.querySelectorAll('ul, ol, [role="list"]')) {
+  const sizes = {};
+  for (const button of list.querySelectorAll('li button, [role="listitem"] button')) {
+    const label = firstText(button).toUpperCase().replace('/', '-');
+    if (!isSize.test(label)) continue;
+    const text = clean(button.textContent).toLocaleUpperCase('tr');
+    const crossed = button.querySelector('del, s, strike, [role="deletion"]') !== null
+      || [button, ...button.querySelectorAll('*')].some(
+           e => clean(e.textContent).toUpperCase() === label
+                && getComputedStyle(e).textDecorationLine.includes('line-through'));
+    sizes[label] = !(crossed || button.disabled || button.getAttribute('aria-disabled') === 'true'
+      || /BENZER ÜRÜN|TÜKENDİ|YAKINDA|HABER VER/.test(text));
+  }
+  if (Object.keys(sizes).length) return sizes;
+}
+return {};
+"""
+
+
+def check_stock_oysho(driver, sizes_to_check):
+    """Stokta olan ilk bedeni, hepsi tükenmişse False, okunamazsa None döndürür."""
+    try:
+        wanted = [size.strip().upper().replace("/", "-") for size in sizes_to_check]
+        deadline = time.time() + 20
+        previous = None
+        while time.time() < deadline:
+            sizes = driver.execute_script(OYSHO_SIZES_JS)
+            if sizes and sizes == previous:
+                print("Oysho bedenleri: " + ", ".join(
+                    f"{label}={'VAR' if in_stock else 'yok'}" for label, in_stock in sizes.items()))
+                for original, size in zip(sizes_to_check, wanted):
+                    if size not in sizes:
+                        print(f"⚠️ {original} bedeni sayfada bulunamadı.")
+                    elif sizes[size]:
+                        print(f"✅ {original} bedeni stokta.")
+                        return original
+                return False if any(size in sizes for size in wanted) else None
+            previous = sizes
+            time.sleep(2)
+        print("⚠️ Oysho: bedenler okunamadı (stok durumu bilinmiyor).")
+    except Exception as e:
+        print(f"An error occurred during Oysho stock check: {e}")
+
+    return None
