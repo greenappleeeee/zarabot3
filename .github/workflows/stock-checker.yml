@@ -5,8 +5,6 @@ on:
     branches:
       - main
   workflow_dispatch:
-  schedule:
-    - cron: '*/5 * * * *'  # Bu satır, GitHub Actions'ın her 5 dakikada bir çalışmasını sağlar
 
 jobs:
   super-fast-stock-check:
