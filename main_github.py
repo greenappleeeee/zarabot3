@@ -166,9 +166,9 @@ def parse_new_item(text):
     if host in ("zara.com", "www.zara.com"):
         store, is_product = "zara", re.search(r"-p\d+\.html$", path)
     elif host in ("stradivarius.com", "www.stradivarius.com"):
-        store, is_product = "stradivarius", re.search(r"-l\d+$", path)
+        store, is_product = "stradivarius", re.search(r"-l\d+$|/c\d+p\d+\.html$", path)
     elif host in ("oysho.com", "www.oysho.com"):
-        store, is_product = "oysho", re.search(r"-l\d+$", path)
+        store, is_product = "oysho", re.search(r"-l\d+$|/c\d+p\d+\.html$", path)
     else:
         return None, "⚠️ Sadece Zara, Stradivarius ve Oysho linklerini ekleyebilirim."
     if not is_product:
@@ -190,6 +190,9 @@ def parse_new_item(text):
     if not person:
         slug = re.sub(r"-[pl]\d+(\.html)?$", "", path.rsplit("/", 1)[-1])
         person = slug.replace("-", " ")[:60]
+        if re.fullmatch(r"c\d+p\d+\.html", slug):
+            # Uygulamadan paylaşılan linkte ürün adı yazmaz
+            person = f"{store.capitalize()} ürünü {slug[-9:-5]}"
     return {"store": store, "url": url, "sizes": sizes, "person": person}, None
 
 def add_item(text):
