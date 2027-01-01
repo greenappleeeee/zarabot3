@@ -1,7 +1,11 @@
+import hashlib
+import html
 import json
 import time
 import random
 import subprocess
+from datetime import datetime
+from zoneinfo import ZoneInfo
 from selenium import webdriver
 from selenium.webdriver.chrome.service import Service
 from selenium.webdriver.chrome.options import Options
@@ -23,60 +27,82 @@ def load_config():
         print("❌ config.json file not found!")
         return None
 
-def save_config(config):
-    """Config dosyasını kaydet ve GitHub'a push et"""
-    try:
-        # Dosyayı kaydet
-        with open("config.json", "w") as config_file:
-            json.dump(config, config_file, indent=2, ensure_ascii=False)
-        
-        # GitHub Actions'ta Git konfigürasyonu ve push
-        if os.getenv('GITHUB_ACTIONS'):
-            try:
-                # Git config
-                subprocess.run(['git', 'config', '--global', 'user.name', 'Stock Checker Bot'], check=True, capture_output=True)
-                subprocess.run(['git', 'config', '--global', 'user.email', 'actions@github.com'], check=True, capture_output=True)
-                
-                # Changes add, commit ve push
-                subprocess.run(['git', 'add', 'config.json'], check=True, capture_output=True)
-                
-                # Check if there are changes to commit
-                result = subprocess.run(['git', 'diff', '--staged', '--quiet'], capture_output=True)
-                if result.returncode != 0:  # There are changes
-                    commit_msg = f"🗑️ Auto-remove found item - {time.strftime('%H:%M:%S')}"
-                    subprocess.run(['git', 'commit', '-m', commit_msg], check=True, capture_output=True)
-                    subprocess.run(['git', 'push'], check=True, capture_output=True)
-                    print("✅ Config changes pushed to GitHub")
-                    return True
-                else:
-                    print("⚠️ No config changes to commit")
-                    return True
-                    
-            except subprocess.CalledProcessError as e:
-                print(f"⚠️ Git operation failed: {e}")
-                return True  # Config file still saved locally
-        else:
-            print("✅ Config saved locally")
-            return True
-            
-    except Exception as e:
-        print(f"❌ Config save failed: {e}")
-        return False
+def item_id(item):
+    """Ürün için kısa ve değişmeyen kimlik (Telegram düğmesinde kullanılır)"""
+    key = item.get("url", "") + "|" + ",".join(item.get("sizes", []))
+    return hashlib.sha1(key.encode("utf-8")).hexdigest()[:12]
 
-def remove_item_from_config(config, item_to_remove):
-    """Stok bulunan ürünü config'den çıkar"""
-    try:
-        original_count = len(config.get("urls", []))
-        config["urls"] = [item for item in config.get("urls", []) if item["url"] != item_to_remove["url"]]
-        removed = original_count - len(config["urls"])
-        
-        if removed > 0:
-            print(f"🗑️ Removed {removed} item from config (stock found)")
-            return save_config(config)
-        return False
-    except Exception as e:
-        print(f"❌ Remove item error: {e}")
-        return False
+def write_config(config):
+    with open("config.json", "w", encoding="utf-8") as config_file:
+        json.dump(config, config_file, indent=2, ensure_ascii=False)
+        config_file.write("\n")
+
+def update_config(change, commit_msg):
+    """config.json'un en güncel halini değiştirip kaydeder.
+
+    change(config) değişiklik yaptıysa True döndürmelidir.
+    GitHub'da önce son sürüm çekilir, böylece arada yapılan düzenlemeler ezilmez.
+    """
+    if not os.getenv("GITHUB_ACTIONS"):
+        config = load_config()
+        if config and change(config):
+            write_config(config)
+        return True
+
+    def git(*args):
+        return subprocess.run(["git", *args], check=True, capture_output=True, text=True)
+
+    for attempt in range(3):
+        try:
+            git("config", "user.name", "Stock Checker Bot")
+            git("config", "user.email", "actions@github.com")
+            git("fetch", "origin", "main")
+            git("reset", "--hard", "origin/main")
+            config = load_config()
+            if not config or not change(config):
+                return bool(config)
+            write_config(config)
+            git("add", "config.json")
+            git("commit", "-m", commit_msg)
+            git("push", "origin", "HEAD:main")
+            print("✅ Config changes pushed to GitHub")
+            return True
+        except subprocess.CalledProcessError as e:
+            print(f"⚠️ Git denemesi {attempt + 1}/3 başarısız: {(e.stderr or '').strip()[-300:]}")
+            time.sleep(2)
+    return False
+
+def set_notified_size(item, size):
+    """Haber verilen bedeni kaydeder (size=None: stok bitti, tekrar gelirse yeniden haber ver)"""
+    target = item_id(item)
+
+    def change(config):
+        changed = False
+        for entry in config.get("urls", []):
+            if item_id(entry) == target and entry.get("notified_size") != size:
+                if size is None:
+                    entry.pop("notified_size", None)
+                else:
+                    entry["notified_size"] = size
+                changed = True
+        return changed
+
+    return update_config(change, f"Stok durumu: {item.get('person', '')} - {size or 'tükendi'}")
+
+def remove_item(target):
+    """Kullanıcı onayladığında ürünü listeden çıkarır. (başarılı mı, ürün adı) döndürür."""
+    removed = []
+
+    def change(config):
+        removed.clear()
+        keep = []
+        for entry in config.get("urls", []):
+            (removed if item_id(entry) == target else keep).append(entry)
+        config["urls"] = keep
+        return bool(removed)
+
+    ok = update_config(change, "🗑️ Kullanıcı onayıyla listeden çıkarıldı")
+    return ok, (removed[0].get("person", "Ürün") if removed else None)
 
 def setup_telegram():
     """Telegram credentials setup"""
@@ -89,7 +115,7 @@ def setup_telegram():
     
     return True, BOT_API, CHAT_ID
 
-def send_telegram_message(message, bot_api, chat_id):
+def send_telegram_message(message, bot_api, chat_id, buttons=None):
     """Telegram message gönder (Linkler tıklanabilir şekilde)"""
     if not bot_api or not chat_id:
         print("⚠️ Telegram message skipped (missing credentials).")
@@ -102,6 +128,8 @@ def send_telegram_message(message, bot_api, chat_id):
         "parse_mode": "HTML",
         "disable_web_page_preview": False  # Linklerin tıklanabilir olmasını sağlar
     }
+    if buttons:
+        payload["reply_markup"] = json.dumps({"inline_keyboard": buttons})
     
     try:
         response = requests.post(url, data=payload, timeout=10)
@@ -199,30 +227,33 @@ def check_single_item(driver, item, telegram_enabled, bot_api, chat_id, config):
             size_in_stock = None
             
         if size_in_stock:
-            # Ürünü config'den çıkar (sürekli bildirim gelmesin)
-            removed = remove_item_from_config(config, item)
-            
-            auto_remove_msg = "🗑️ Ürün takip listesinden çıkarıldı" if removed else "⚠️ Manuel listeden çıkarmanız gerekiyor"
-            
-            message = f"🛍️ <b>STOK BULUNDU!</b>\n\n" \
-                     f"👤 Kişi: <b>{person}</b>\n" \
-                     f"📏 Beden: <b>{size_in_stock}</b>\n" \
-                     f"🏪 Mağaza: <b>{store.upper()}</b>\n" \
-                     f"🔗 <a href='{url}'>Ürün Linki</a>\n" \
-                     f"⏰ Zaman: {time.strftime('%H:%M:%S')}\n\n" \
-                     f"{auto_remove_msg}"
-            
             print(f"🎉 STOCK FOUND: {size_in_stock} - {store.upper()}")
-            print(f"🗑️ Auto-removed from list: {removed}")
-            
-            if telegram_enabled:
-                send_telegram_message(message, bot_api, chat_id)
-            
+
+            if item.get("notified_size") == size_in_stock:
+                print("🔕 Bu stok için daha önce haber verildi.")
+                return True
+
+            now = datetime.now(ZoneInfo("Europe/Istanbul")).strftime("%H:%M")
+            message = f"🛍️ <b>STOK BULUNDU!</b>\n\n" \
+                     f"👤 Ürün: <b>{html.escape(person)}</b>\n" \
+                     f"📏 Beden: <b>{html.escape(size_in_stock)}</b>\n" \
+                     f"🏪 Mağaza: <b>{store.upper()}</b>\n" \
+                     f"🔗 <a href=\"{html.escape(url)}\">Ürün Linki</a>\n" \
+                     f"⏰ Zaman: {now}\n\n" \
+                     f"Sen çıkarana kadar takip sürüyor."
+            buttons = [[{"text": "✅ Aldım, listeden çıkar", "callback_data": "sil:" + item_id(item)}]]
+
+            # Önce mesaj, sonra kayıt: mesaj gitmezse bir sonraki kontrolde tekrar denenir
+            if telegram_enabled and send_telegram_message(message, bot_api, chat_id, buttons):
+                set_notified_size(item, size_in_stock)
             return True
-        else:
-            print(f"❌ No stock found for sizes: {', '.join(sizes_to_check)}")
-            return False
-            
+
+        print(f"❌ No stock found for sizes: {', '.join(sizes_to_check)}")
+        if size_in_stock is False and item.get("notified_size"):
+            # Kesin olarak tükendi: tekrar gelirse yeniden haber ver
+            set_notified_size(item, None)
+        return False
+
     except TimeoutException:
         print(f"⏱️ Timeout while checking {url}")
         return False
@@ -233,35 +264,61 @@ def check_single_item(driver, item, telegram_enabled, bot_api, chat_id, config):
         print(f"❌ Error checking {url}: {e}")
         return False
 
-def check_for_list_command(bot_api, chat_id):
-    # Önce webhook'u devre dışı bırakalım (Hata almamak için)
-    requests.get(f"https://api.telegram.org/bot{bot_api}/deleteWebhook")
-    
-    url = f"https://api.telegram.org/bot{bot_api}/getUpdates?offset=0"
+def send_item_list(bot_api, chat_id):
+    items = (load_config() or {}).get("urls", [])
+    if not items:
+        send_telegram_message("📋 Takip listesi boş.", bot_api, chat_id)
+        return
+    reply = "📋 <b>Takip Edilen Ürünler:</b>\n\n"
+    buttons = []
+    for i, item in enumerate(items, 1):
+        sizes = ", ".join(item.get("sizes", []))
+        status = f" ✅ stokta: {item['notified_size']}" if item.get("notified_size") else ""
+        reply += html.escape(f"{i}. {item['store'].upper()} - {item['person']} ({sizes}){status}") + "\n"
+        buttons.append([{"text": f"🗑️ {i}. ürünü çıkar", "callback_data": "sil:" + item_id(item)}])
+    send_telegram_message(reply, bot_api, chat_id, buttons)
+
+def handle_telegram_updates(bot_api, chat_id):
+    """'listele' mesajını ve 'listeden çıkar' düğmelerini işler (sadece kendi sohbetinden)"""
+    api = f"https://api.telegram.org/bot{bot_api}"
     try:
-        response = requests.get(url, timeout=10).json()
-        if response.get("ok"):
-            messages = response.get("result", [])
-            for msg in messages:
-                # Sadece mesajı olanları al
-                if "message" in msg:
-                    message_text = msg["message"].get("text", "").lower()
-                    msg_id = msg.get("update_id")
-                    
-                    if message_text == "listele":
-                        config = load_config()
-                        items = config.get("urls", [])
-                        reply = "📋 <b>Takip Edilen Ürünler:</b>\n\n"
-                        for i, item in enumerate(items, 1):
-                            reply += f"{i}. {item['store'].upper()} - {item['person']}\n"
-                        
-                        send_telegram_message(reply, bot_api, chat_id)
-                        
-                        # Bu mesajı "okundu" olarak işaretle (Offset'i güncelle)
-                        requests.get(f"https://api.telegram.org/bot{bot_api}/getUpdates?offset={msg_id + 1}")
-                        print("✅ 'listele' komutu işlendi.")
+        requests.get(f"{api}/deleteWebhook", timeout=10)
+        response = requests.get(f"{api}/getUpdates", timeout=10).json()
+        updates = response.get("result", []) if response.get("ok") else []
+        handled = set()
+        for update in updates:
+            callback = update.get("callback_query")
+            message = (callback or {}).get("message") or update.get("message") or {}
+            if str(message.get("chat", {}).get("id")) != str(chat_id).strip():
+                continue
+
+            if callback:
+                data = callback.get("data", "")
+                try:
+                    requests.post(f"{api}/answerCallbackQuery",
+                                  data={"callback_query_id": callback["id"]}, timeout=10)
+                except requests.exceptions.RequestException:
+                    pass
+                if data.startswith("sil:") and data not in handled:
+                    handled.add(data)
+                    ok, name = remove_item(data[4:])
+                    if not ok:
+                        text = "⚠️ Ürün listeden çıkarılamadı. Düğmeye tekrar bas."
+                    elif name:
+                        text = f"🗑️ <b>{html.escape(name)}</b> listeden çıkarıldı."
+                    else:
+                        text = "Bu ürün zaten listede yok."
+                    send_telegram_message(text, bot_api, chat_id)
+            elif message.get("text", "").strip().lower().lstrip("/") == "listele" and "listele" not in handled:
+                handled.add("listele")
+                send_item_list(bot_api, chat_id)
+
+        if updates:
+            # Hepsini okundu say
+            requests.get(f"{api}/getUpdates",
+                         params={"offset": updates[-1]["update_id"] + 1, "limit": 1}, timeout=10)
     except Exception as e:
-        print(f"Komut kontrolü hatası: {e}")
+        print(f"Komut kontrolü hatası: {type(e).__name__}")
 
 def main():
     """Super Fast Stock Checker - GitHub Actions Optimized"""
@@ -271,7 +328,7 @@ def main():
     # 1. 3. Madde: Telegram listele komutunu kontrol et
     telegram_enabled, bot_api, chat_id = setup_telegram()
     if telegram_enabled:
-        check_for_list_command(bot_api, chat_id)
+        handle_telegram_updates(bot_api, chat_id)
 
     # 2. Config yükle (Bu satır her seferinde güncel okur)
     config = load_config()
@@ -331,23 +388,14 @@ def main():
     print(f"\n⚡ FAST SUMMARY")
     print(f"✅ Checked: {checked_count} | 🛍️ Found: {'YES' if found_stock else 'NO'}")
     print(f"📋 Remaining items: {remaining_items} | ⏱️ End: {time.strftime('%H:%M:%S')}")
-    print(f"🏁 Next check in 5min" if remaining_items > 0 else "🎯 All items found - add new items to config.json")
+    print(f"🏁 Next check in 5min")
     
     # Telegram summary and special cases
     if telegram_enabled:
         current_minute = int(time.strftime('%M'))
         
-        # If no items left, send completion message
-        if remaining_items == 0:
-            completion_message = f"🎯 <b>Tüm Ürünler Bulundu!</b>\n\n" \
-                               f"✅ Checked: {checked_count} items\n" \
-                               f"🛍️ All stocks found and removed\n" \
-                               f"📝 Add new items to config.json\n" \
-                               f"⏰ {time.strftime('%H:%M')}"
-            send_telegram_message(completion_message, bot_api, chat_id)
-        
         # Send hourly summary only if items remain and no stock found
-        elif not found_stock and (current_minute % 60 == 0):
+        if not found_stock and (current_minute % 60 == 0):
             summary_message = f"⚡ <b>Hourly Stock Summary</b>\n\n" \
                              f"✅ System running every 5 min\n" \
                              f"📋 {remaining_items} items being tracked\n" \

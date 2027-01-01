@@ -66,7 +66,7 @@ def check_stock_zara(driver, sizes_to_check):
                         similar_products_text = button.find_element(By.CLASS_NAME, "size-selector-sizes-size__action").text.strip()
                         if "Benzer ürünler" in similar_products_text:
                             print(f"The {size_label} size is out of stock and showing similar products.")
-                            return False
+                            continue
                     except NoSuchElementException:
                         pass  # No "Benzer ürünler" text found, proceed with normal check
 
@@ -76,13 +76,15 @@ def check_stock_zara(driver, sizes_to_check):
                         return size_label
                     else:
                         print(f"The {size_label} size is out of stock.")
-                        return False
+                        continue
             except Exception as e:
                 print(f"Error processing size element: {e}")
                 continue
 
         if not any(sizes_found.values()):
             print(f"Sizes {', '.join(sizes_to_check)} not found.")
+        else:
+            return False  # Bedenler okundu, hepsi tükenmiş
     except Exception as e:
         print(f"An error occurred during the operation: {e}")
 
@@ -163,6 +165,8 @@ def check_stock_bershka(driver, sizes_to_check):
 
         if not any(sizes_found.values()):
             print(f"⚠️ Sizes {', '.join(sizes_to_check)} not found.")
+        else:
+            return False  # Bedenler okundu, hepsi tükenmiş
     except Exception as e:
         print(f"An error occurred while checking Bershka stock: {e}")
 
@@ -202,7 +206,7 @@ return result;
 
 
 def check_stock_stradivarius(driver, sizes_to_check):
-    """Stokta olan ilk bedeni döndürür. Emin olamazsa None döndürür (yanlış bildirim atmaz)."""
+    """Stokta olan ilk bedeni, hepsi tükenmişse False, okunamazsa None döndürür."""
     try:
         wanted = [size.strip().upper() for size in sizes_to_check]
 
@@ -230,6 +234,8 @@ def check_stock_stradivarius(driver, sizes_to_check):
             elif sizes[size]:
                 print(f"✅ {original} bedeni stokta.")
                 return original
+        if any(size in sizes for size in wanted):
+            return False  # Bedenler okundu, hepsi tükenmiş
     except Exception as e:
         print(f"An error occurred during Stradivarius stock check: {e}")
 
