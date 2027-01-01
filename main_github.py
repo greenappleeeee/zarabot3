@@ -111,7 +111,8 @@ HELP_TEXT = (
     "<code>ÜRÜN_LİNKİ S siyah ceket</code>\n\n"
     "Birden fazla beden: <code>ÜRÜN_LİNKİ S,M siyah ceket</code>\n"
     "İsim yazmasan da olur. Zara ve Stradivarius linkleri çalışır.\n\n"
-    "📋 Listeyi görmek ve ürün çıkarmak için: <b>listele</b>"
+    "📋 Listeyi görmek ve ürün çıkarmak için: <b>listele</b>\n"
+    "🔎 Şu anki stok durumunu görmek için: <b>kontrol</b>"
 )
 SIZE_PATTERN = re.compile(r"(?:X{0,3}S|M|X{0,3}L|[2-5]XL|(?:XS|S|M|L)-(?:S|M|L|XL)|\d{2})")
 
@@ -261,6 +262,29 @@ def setup_chrome_driver():
         print(f"❌ Chrome driver setup failed: {e}")
         return None
 
+def describe_result(driver, item, result):
+    """'kontrol' cevabı için tek ürünün durumunu yazar"""
+    if result:
+        return f"✅ stokta: {result}"
+    if result is False:
+        return "❌ tükenmiş"
+    product = re.search(r"-([pl]\d+)", urlparse(item.get("url", "")).path)
+    current = str(getattr(driver, "current_url", ""))
+    if product and current and product.group(1) not in current:
+        return "🚫 ürün sayfası açılmıyor, kaldırılmış olabilir"
+    title = str(getattr(driver, "title", ""))[:60]
+    return f"⚠️ okunamadı (sayfa: {title or 'boş'})"
+
+# Son çalışmadaki sonuçlar: item_id -> durum yazısı
+RESULTS = {}
+
+def send_check_report(urls, bot_api, chat_id):
+    report = "🔎 <b>Kontrol sonucu</b>\n\n"
+    for i, item in enumerate(urls, 1):
+        status = RESULTS.get(item_id(item), "⚠️ sayfa açılamadı")
+        report += html.escape(f"{i}. {item['person']} ({', '.join(item['sizes'])})\n   {status}") + "\n"
+    send_telegram_message(report, bot_api, chat_id)
+
 def check_single_item(driver, item, telegram_enabled, bot_api, chat_id, config):
     """Tek item için stok kontrolü"""
     try:
@@ -297,7 +321,10 @@ def check_single_item(driver, item, telegram_enabled, bot_api, chat_id, config):
         except Exception as e:
             print(f"⚠️ Store checker failed for {store}: {e}")
             size_in_stock = None
-            
+
+        RESULTS[item_id(item)] = describe_result(driver, item, size_in_stock)
+        print(f"Sonuç: {RESULTS[item_id(item)]}")
+
         if size_in_stock:
             print(f"🎉 STOCK FOUND: {size_in_stock} - {store.upper()}")
 
@@ -351,7 +378,11 @@ def send_item_list(bot_api, chat_id):
     send_telegram_message(reply, bot_api, chat_id, buttons)
 
 def handle_telegram_updates(bot_api, chat_id):
-    """Ürün ekleme, 'listele' ve 'listeden çıkar' isteklerini işler (sadece kendi sohbetinden)"""
+    """Ürün ekleme, 'listele' ve 'listeden çıkar' isteklerini işler (sadece kendi sohbetinden).
+
+    'kontrol' yazıldıysa True döndürür (kontrol bitince sonuç gönderilir).
+    """
+    report_requested = False
     api = f"https://api.telegram.org/bot{bot_api}"
     try:
         requests.get(f"{api}/deleteWebhook", timeout=10)
@@ -390,6 +421,8 @@ def handle_telegram_updates(bot_api, chat_id):
             handled.add(command)
             if command == "listele":
                 send_item_list(bot_api, chat_id)
+            elif command == "kontrol":
+                report_requested = True
             elif re.search(r"https?://\S+", text):
                 send_telegram_message(add_item(text), bot_api, chat_id)
             elif command in ("start", "yardım", "yardim", "ekle"):
@@ -401,6 +434,7 @@ def handle_telegram_updates(bot_api, chat_id):
                          params={"offset": updates[-1]["update_id"] + 1, "limit": 1}, timeout=10)
     except Exception as e:
         print(f"Komut kontrolü hatası: {type(e).__name__}")
+    return report_requested
 
 def main():
     """Super Fast Stock Checker - GitHub Actions Optimized"""
@@ -409,8 +443,9 @@ def main():
 
     # 1. 3. Madde: Telegram listele komutunu kontrol et
     telegram_enabled, bot_api, chat_id = setup_telegram()
+    report_requested = False
     if telegram_enabled:
-        handle_telegram_updates(bot_api, chat_id)
+        report_requested = handle_telegram_updates(bot_api, chat_id)
 
     # 2. Config yükle (Bu satır her seferinde güncel okur)
     config = load_config()
@@ -474,6 +509,8 @@ def main():
     
     # Telegram summary and special cases
     if telegram_enabled:
+        if report_requested:
+            send_check_report(urls_to_check, bot_api, chat_id)
         current_minute = int(time.strftime('%M'))
         
         # Send hourly summary only if items remain and no stock found
