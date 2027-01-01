@@ -3,8 +3,10 @@ import html
 import json
 import time
 import random
+import re
 import subprocess
 from datetime import datetime
+from urllib.parse import urlparse, unquote
 from zoneinfo import ZoneInfo
 from selenium import webdriver
 from selenium.webdriver.chrome.service import Service
@@ -103,6 +105,76 @@ def remove_item(target):
 
     ok = update_config(change, "🗑️ Kullanıcı onayıyla listeden çıkarıldı")
     return ok, (removed[0].get("person", "Ürün") if removed else None)
+
+HELP_TEXT = (
+    "➕ <b>Ürün eklemek için</b> linki ve bedeni birlikte yaz:\n"
+    "<code>ÜRÜN_LİNKİ S siyah ceket</code>\n\n"
+    "Birden fazla beden: <code>ÜRÜN_LİNKİ S,M siyah ceket</code>\n"
+    "İsim yazmasan da olur. Zara ve Stradivarius linkleri çalışır.\n\n"
+    "📋 Listeyi görmek ve ürün çıkarmak için: <b>listele</b>"
+)
+SIZE_PATTERN = re.compile(r"(?:X{0,3}S|M|X{0,3}L|[2-5]XL|(?:XS|S|M|L)-(?:S|M|L|XL)|\d{2})")
+
+def parse_new_item(text):
+    """'link beden isim' mesajını çözer. (ürün, hata mesajı) döndürür."""
+    match = re.search(r"https?://\S+", text)
+    url = match.group(0)
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    path = unquote(parsed.path)
+
+    if host in ("zara.com", "www.zara.com"):
+        store, is_product = "zara", re.search(r"-p\d+\.html$", path)
+    elif host in ("stradivarius.com", "www.stradivarius.com"):
+        store, is_product = "stradivarius", re.search(r"-l\d+$", path)
+    else:
+        return None, "⚠️ Sadece Zara ve Stradivarius linklerini ekleyebilirim."
+    if not is_product:
+        return None, ("⚠️ Bu link bir ürün sayfası gibi görünmüyor. Ürünü tarayıcıda açıp "
+                      "adres çubuğundaki linki gönder.")
+
+    sizes, name = [], []
+    rest = text[:match.start()] + " " + text[match.end():]
+    for word in rest.split():
+        parts = [part.upper() for part in word.split(",") if part]
+        if parts and all(SIZE_PATTERN.fullmatch(part) for part in parts):
+            sizes.extend(part for part in parts if part not in sizes)
+        elif parts:
+            name.append(word)
+    if not sizes:
+        return None, "⚠️ Beden yazmadın, ürünü eklemedim.\n\n" + HELP_TEXT
+
+    person = " ".join(name)[:60]
+    if not person:
+        slug = re.sub(r"-[pl]\d+(\.html)?$", "", path.rsplit("/", 1)[-1])
+        person = slug.replace("-", " ")[:60]
+    return {"store": store, "url": url, "sizes": sizes, "person": person}, None
+
+def add_item(text):
+    """Telegram mesajındaki ürünü listeye ekler, kullanıcıya gidecek cevabı döndürür."""
+    item, error = parse_new_item(text)
+    if error:
+        return error
+    result = {}
+
+    def change(config):
+        urls = config.setdefault("urls", [])
+        result["exists"] = any(item_id(entry) == item_id(item) for entry in urls)
+        if not result["exists"]:
+            urls.append(item)
+        result["count"] = len(urls)
+        return not result["exists"]
+
+    if not update_config(change, f"➕ Telegram'dan eklendi: {item['person']}"):
+        return "⚠️ Ürün eklenemedi, lütfen tekrar gönder."
+    if result["exists"]:
+        return "ℹ️ Bu ürün bu bedenle zaten listede."
+    reply = (f"➕ <b>{html.escape(item['person'])}</b> eklendi.\n"
+             f"🏪 {item['store'].upper()} | 📏 {', '.join(item['sizes'])}\n"
+             f"📋 Toplam {result['count']} ürün")
+    if result["count"] > 12:
+        reply += "\n⚠️ Liste uzadı, kontroller yetişmeyebilir. Gerekmeyenleri çıkar."
+    return reply
 
 def setup_telegram():
     """Telegram credentials setup"""
@@ -279,7 +351,7 @@ def send_item_list(bot_api, chat_id):
     send_telegram_message(reply, bot_api, chat_id, buttons)
 
 def handle_telegram_updates(bot_api, chat_id):
-    """'listele' mesajını ve 'listeden çıkar' düğmelerini işler (sadece kendi sohbetinden)"""
+    """Ürün ekleme, 'listele' ve 'listeden çıkar' isteklerini işler (sadece kendi sohbetinden)"""
     api = f"https://api.telegram.org/bot{bot_api}"
     try:
         requests.get(f"{api}/deleteWebhook", timeout=10)
@@ -309,9 +381,19 @@ def handle_telegram_updates(bot_api, chat_id):
                     else:
                         text = "Bu ürün zaten listede yok."
                     send_telegram_message(text, bot_api, chat_id)
-            elif message.get("text", "").strip().lower().lstrip("/") == "listele" and "listele" not in handled:
-                handled.add("listele")
+                continue
+
+            text = message.get("text", "").strip()
+            command = text.lower().lstrip("/")
+            if command in handled:
+                continue
+            handled.add(command)
+            if command == "listele":
                 send_item_list(bot_api, chat_id)
+            elif re.search(r"https?://\S+", text):
+                send_telegram_message(add_item(text), bot_api, chat_id)
+            elif command in ("start", "yardım", "yardim", "ekle"):
+                send_telegram_message(HELP_TEXT, bot_api, chat_id)
 
         if updates:
             # Hepsini okundu say
