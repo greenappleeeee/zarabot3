@@ -17,7 +17,7 @@ from selenium.common.exceptions import TimeoutException, WebDriverException
 from webdriver_manager.chrome import ChromeDriverManager
 import os
 import requests
-from scraperHelpers import check_stock_zara, check_stock_bershka, check_stock_stradivarius, check_stock_oysho
+from scraperHelpers import check_stock_zara, check_stock_bershka, check_stock_stradivarius, check_stock_oysho, read_price
 
 def load_config():
     """Config dosyasını yükle"""
@@ -74,22 +74,40 @@ def update_config(change, commit_msg):
             time.sleep(2)
     return False
 
-def set_notified_size(item, size):
-    """Haber verilen bedeni kaydeder (size=None: stok bitti, tekrar gelirse yeniden haber ver)"""
+def save_item_state(item, **fields):
+    """Ürünün son durumunu kaydeder: notified_size (haber verilen beden), price (son fiyat).
+
+    notified_size=None: stok bitti, tekrar gelirse yeniden haber ver.
+    """
     target = item_id(item)
 
     def change(config):
         changed = False
         for entry in config.get("urls", []):
-            if item_id(entry) == target and entry.get("notified_size") != size:
-                if size is None:
-                    entry.pop("notified_size", None)
+            if item_id(entry) != target:
+                continue
+            for key, value in fields.items():
+                if entry.get(key) == value:
+                    continue
+                if value is None:
+                    entry.pop(key, None)
                 else:
-                    entry["notified_size"] = size
+                    entry[key] = value
                 changed = True
         return changed
 
-    return update_config(change, f"Stok durumu: {item.get('person', '')} - {size or 'tükendi'}")
+    return update_config(change, f"Durum güncellendi: {item.get('person', '')}")
+
+def price_value(text):
+    """'2.590,00 TL' -> 2590.0"""
+    return float(re.sub(r"[^\d,]", "", text).replace(",", "."))
+
+def price_change_text(old, new):
+    """'3.290,00 TL → 2.590,00 TL (%21 indirim)' gibi yazar"""
+    before, after = price_value(old), price_value(new)
+    percent = round(abs(after - before) / before * 100) if before else 0
+    kind = "indirim" if after < before else "artış"
+    return f"{old} → <b>{new}</b> (%{percent} {kind})"
 
 def remove_item(target):
     """Kullanıcı onayladığında ürünü listeden çıkarır. (başarılı mı, ürün adı) döndürür."""
@@ -110,7 +128,8 @@ ADD_TEXT = (
     "➕ <b>Ürün eklemek için</b> linki ve bedeni birlikte yaz:\n"
     "<code>ÜRÜN_LİNKİ S siyah ceket</code>\n\n"
     "Birden fazla beden: <code>ÜRÜN_LİNKİ S,M siyah ceket</code>\n"
-    "İsim yazmasan da olur. Zara, Stradivarius ve Oysho linkleri çalışır."
+    "İsim yazmasan da olur. Zara, Stradivarius ve Oysho linkleri çalışır.\n\n"
+    "💰 Ürün stoktaysa fiyatı değişince de haber veririm, ayrıca bir şey yazman gerekmez."
 )
 HELP_TEXT = (
     "🤖 <b>Neler yapabilirim?</b>\n\n"
@@ -348,35 +367,64 @@ def check_single_item(driver, item, telegram_enabled, bot_api, chat_id, config):
             print(f"⚠️ Store checker failed for {store}: {e}")
             size_in_stock = None
 
-        RESULTS[item_id(item)] = describe_result(driver, item, size_in_stock)
+        price = read_price(driver) if size_in_stock is not None else None
+        old_price = item.get("price")
+        price_changed = bool(price and old_price and price != old_price)
+
+        RESULTS[item_id(item)] = describe_result(driver, item, size_in_stock) + (f" | {price}" if price else "")
         print(f"Sonuç: {RESULTS[item_id(item)]}")
 
         if size_in_stock:
             print(f"🎉 STOCK FOUND: {size_in_stock} - {store.upper()}")
 
+            now = datetime.now(ZoneInfo("Europe/Istanbul")).strftime("%H:%M")
+            buttons = [[{"text": "✅ Aldım, listeden çıkar", "callback_data": "sil:" + item_id(item)}]]
+
             if item.get("notified_size") == size_in_stock:
                 print("🔕 Bu stok için daha önce haber verildi.")
+                if price_changed:
+                    dropped = price_value(price) < price_value(old_price)
+                    message = f"{'💸 <b>FİYAT DÜŞTÜ!</b>' if dropped else '📈 <b>FİYAT ARTTI</b>'}\n\n" \
+                             f"👤 Ürün: <b>{html.escape(person)}</b>\n" \
+                             f"💰 {price_change_text(old_price, price)}\n" \
+                             f"📏 Stokta: <b>{html.escape(size_in_stock)}</b>\n" \
+                             f"🏪 Mağaza: <b>{store.upper()}</b>\n" \
+                             f"🔗 <a href=\"{html.escape(url)}\">Ürün Linki</a>\n" \
+                             f"⏰ Zaman: {now}"
+                    # Mesaj gitmezse eski fiyat kalır, sonraki kontrolde tekrar denenir
+                    if telegram_enabled and send_telegram_message(message, bot_api, chat_id, buttons):
+                        save_item_state(item, price=price)
+                elif price and not old_price:
+                    save_item_state(item, price=price)
                 return True
 
-            now = datetime.now(ZoneInfo("Europe/Istanbul")).strftime("%H:%M")
+            price_line = ""
+            if price:
+                price_line = f"💰 Fiyat: {price_change_text(old_price, price) if price_changed else price}\n"
             message = f"🛍️ <b>STOK BULUNDU!</b>\n\n" \
                      f"👤 Ürün: <b>{html.escape(person)}</b>\n" \
                      f"📏 Beden: <b>{html.escape(size_in_stock)}</b>\n" \
+                     f"{price_line}" \
                      f"🏪 Mağaza: <b>{store.upper()}</b>\n" \
                      f"🔗 <a href=\"{html.escape(url)}\">Ürün Linki</a>\n" \
                      f"⏰ Zaman: {now}\n\n" \
                      f"Sen çıkarana kadar takip sürüyor."
-            buttons = [[{"text": "✅ Aldım, listeden çıkar", "callback_data": "sil:" + item_id(item)}]]
 
             # Önce mesaj, sonra kayıt: mesaj gitmezse bir sonraki kontrolde tekrar denenir
             if telegram_enabled and send_telegram_message(message, bot_api, chat_id, buttons):
-                set_notified_size(item, size_in_stock)
+                save_item_state(item, notified_size=size_in_stock, **({"price": price} if price else {}))
             return True
 
         print(f"❌ No stock found for sizes: {', '.join(sizes_to_check)}")
-        if size_in_stock is False and item.get("notified_size"):
-            # Kesin olarak tükendi: tekrar gelirse yeniden haber ver
-            set_notified_size(item, None)
+        if size_in_stock is False:
+            # Kesin olarak tükendi: tekrar gelirse yeniden haber ver. Fiyat sessizce güncellenir.
+            state = {}
+            if item.get("notified_size"):
+                state["notified_size"] = None
+            if price and price != old_price:
+                state["price"] = price
+            if state:
+                save_item_state(item, **state)
         return False
 
     except TimeoutException:
@@ -399,6 +447,7 @@ def send_item_list(bot_api, chat_id):
     for i, item in enumerate(items, 1):
         sizes = ", ".join(item.get("sizes", []))
         status = f" ✅ stokta: {item['notified_size']}" if item.get("notified_size") else ""
+        status += f" | {item['price']}" if item.get("price") else ""
         reply += html.escape(f"{i}. {item['store'].upper()} - {item['person']} ({sizes}){status}") + "\n"
         buttons.append([{"text": f"🗑️ {i}. ürünü çıkar", "callback_data": "sil:" + item_id(item)}])
     send_telegram_message(reply, bot_api, chat_id, buttons)

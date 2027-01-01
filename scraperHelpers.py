@@ -289,3 +289,35 @@ def check_stock_oysho(driver, sizes_to_check):
         print(f"An error occurred during Oysho stock check: {e}")
 
     return None
+
+
+# Ürün başlığından sonraki ilk güncel (üstü çizili olmayan) fiyatı okur. Üç mağazada da aynı çalışır.
+PRICE_JS = r"""
+const clean = t => (t || '').replace(/\s+/g, ' ').trim();
+const isPrice = /^\d{1,3}(\.\d{3})*,\d{2} ?(TL|TRY|₺)$/;
+const struck = 'del, s, strike, [role="deletion"]';
+const lined = e => getComputedStyle(e).textDecorationLine.includes('line-through');
+const title = document.querySelector('main h1') || document.querySelector('h1');
+if (!title) return null;
+for (const el of document.querySelectorAll('span, p, div, ins, strong, b')) {
+  if (!(title.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING)) continue;
+  const text = clean(el.textContent);
+  if (text.length > 20 || !isPrice.test(text)) continue;
+  if (el.closest(struck) || el.querySelector(struck)) continue;
+  let crossed = [el, ...el.querySelectorAll('*')].some(lined);
+  for (let a = el.parentElement, i = 0; a && i < 4 && !crossed; a = a.parentElement, i++) crossed = lined(a);
+  if (!crossed) return text.replace(/ ?(TL|TRY|₺)$/, ' TL');
+}
+return null;
+"""
+
+
+def read_price(driver):
+    """Güncel fiyatı '2.590,00 TL' gibi döndürür. Emin olamazsa None döndürür."""
+    try:
+        first = driver.execute_script(PRICE_JS)
+        time.sleep(1)
+        return first if first and first == driver.execute_script(PRICE_JS) else None
+    except Exception as e:
+        print(f"Fiyat okunamadı: {type(e).__name__}")
+        return None
