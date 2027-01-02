@@ -28,6 +28,14 @@
       "person": "beyaz eldiven",
       "notified_size": "S",
       "price": "1.290,00 TL"
+    },
+    {
+      "store": "stradivarius",
+      "url": "https://www.stradivarius.com/tr/tr/c0p511320289.html?colorId=202",
+      "sizes": [
+        "S"
+      ],
+      "person": "çizgili blazer"
     }
   ],
   "sleep_min_seconds": 60,
